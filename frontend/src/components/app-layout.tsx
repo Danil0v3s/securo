@@ -192,7 +192,11 @@ export function AppLayout() {
   const visibleAccounts = activeAccountIds
     ? allAccounts.filter((a) => activeAccountIds.includes(a.id))
     : allAccounts
+  // Spendable cash total: exclude credit cards so this matches the dashboard's
+  // spendable headline. Card debt shows on its own per-account row below, not
+  // netted into the sidebar total.
   const totalBalance = visibleAccounts.reduce((sum, a) => {
+    if (a.type === 'credit_card') return sum
     return sum + Number(a.balance_primary ?? a.current_balance)
   }, 0)
   const versionA11yLabel = t('app.versionAriaLabel', { version: APP_VERSION })

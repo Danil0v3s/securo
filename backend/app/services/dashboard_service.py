@@ -38,6 +38,53 @@ def _month_range(month: date) -> tuple[date, date]:
     return month_start, month_end
 
 
+def _cycle_start_day(user: Optional[User]) -> Optional[int]:
+    """Read the user's configured pay-cycle start day (1–28), or None.
+
+    None means the classic calendar-month behavior. Capped at 28 so the day
+    exists in every month (no Feb/short-month edge cases)."""
+    if user is None:
+        return None
+    day = (user.preferences or {}).get("pay_cycle_start_day")
+    if isinstance(day, bool):  # bool is an int subclass — reject True/False
+        return None
+    if isinstance(day, int) and 1 <= day <= 28:
+        return day
+    return None
+
+
+def _period_range(month: date, cycle_start_day: Optional[int]) -> tuple[date, date]:
+    """Return the [start, end) reporting window for a given ``month``.
+
+    Without a pay cycle this is just the calendar month. With a pay-cycle start
+    day D, the period *labeled* by calendar month M runs from day D of the
+    PREVIOUS month up to (but not including) day D of month M — i.e. the pay
+    cycle that funds month M. This lets an end-of-month paycheck fall inside the
+    month it actually pays for, instead of the prior calendar bucket.
+
+    End is exclusive, matching ``_month_range`` and the ``report_date < end``
+    filters throughout ``get_summary``."""
+    if not cycle_start_day:
+        return _month_range(month)
+    end = month.replace(day=cycle_start_day)
+    if month.month == 1:
+        start = month.replace(year=month.year - 1, month=12, day=cycle_start_day)
+    else:
+        start = month.replace(month=month.month - 1, day=cycle_start_day)
+    return start, end
+
+
+async def _convert_dict_to_primary(
+    session: AsyncSession, by_currency: dict[str, float], primary_currency: str, cutoff: date
+) -> float:
+    """Sum a {currency: amount} dict into the primary currency at ``cutoff``."""
+    total = 0.0
+    for currency, amount in by_currency.items():
+        converted, _ = await convert(session, Decimal(str(amount)), currency, primary_currency, cutoff)
+        total += float(converted)
+    return total
+
+
 async def _get_recurring_projections(
     session: AsyncSession,
     workspace_id: uuid.UUID,
@@ -108,8 +155,18 @@ async def get_summary(
     if not month:
         month = date.today().replace(day=1)
 
-    month_start, month_end = _month_range(month)
     today = date.today()
+
+    # Load the user up-front: needed both for the pay-cycle period window
+    # (below) and the primary-currency conversions further down.
+    user = await session.get(User, user_id)
+
+    # Pay-cycle period (issue: end-of-month pay). When the user has configured a
+    # pay-cycle start day, the dashboard period runs payday→payday instead of
+    # 1st→last, so an end-of-month paycheck lands in the month it funds. Falls
+    # back to the calendar month when unset.
+    cycle_start_day = _cycle_start_day(user)
+    month_start, month_end = _period_range(month, cycle_start_day)
 
     # Collection filter (issue #105): show the *raw* P&L/balances of the
     # collection's accounts, plus the assets in its wallets (asset_group_ids);
@@ -125,7 +182,6 @@ async def get_summary(
     # aggregation queries bucket credit card transactions by the bill's due
     # date (effective_date) instead of the purchase date — gives a true
     # cash-flow view.
-    user = await session.get(User, user_id)
     accounting_mode = await get_credit_card_accounting_mode(session)
     report_date = reporting_date_col(accounting_mode)
 
@@ -139,10 +195,17 @@ async def get_summary(
         # Current or future month: today
         cutoff = today
 
-    total_balance = await _total_balance_by_currency(session, workspace_id, cutoff, account_ids)
+    # Split into spendable cash vs credit-card liabilities so the headline can
+    # show money you actually have, with card debt on its own line rather than
+    # silently netted in. total_balance (the net of the two) is reassembled
+    # below for the by-currency breakdown and backward compatibility.
+    spendable_balance, liabilities_balance = await _balances_split_by_currency(
+        session, workspace_id, cutoff, account_ids
+    )
 
-    # For current/future months, project the total balance by adding recurring
-    # projections from cutoff+1 through month_end.
+    # For current/future months, project the spendable balance by adding
+    # recurring projections from cutoff+1 through month_end. Projections carry
+    # no account type; they land on the spendable side (the headline figure).
     if month_end > cutoff:
         projection_start = cutoff + timedelta(days=1)
         balance_projections = await _get_recurring_projections(
@@ -150,7 +213,7 @@ async def get_summary(
         )
         for proj in balance_projections:
             signed = proj["amount"] if proj["type"] == "credit" else -proj["amount"]
-            total_balance[proj["currency"]] = total_balance.get(proj["currency"], 0.0) + signed
+            spendable_balance[proj["currency"]] = spendable_balance.get(proj["currency"], 0.0) + signed
 
     # Monthly income and expenses — exclude opening_balance so initial deposits
     # don't inflate the month's income figure. counts_as_user_pnl() skips
@@ -263,15 +326,21 @@ async def get_summary(
         group_ids=(asset_group_ids or []) if filtered else None,
     )
 
-    # Add asset values to total balance
+    # Assets (positive net worth) count toward the spendable side.
     for currency, amount in assets_value.items():
-        total_balance[currency] = total_balance.get(currency, 0.0) + amount
+        spendable_balance[currency] = spendable_balance.get(currency, 0.0) + amount
 
-    # Convert totals to primary currency
-    total_balance_primary = 0.0
-    for currency, amount in total_balance.items():
-        converted, _ = await convert(session, Decimal(str(amount)), currency, primary_currency, cutoff)
-        total_balance_primary += float(converted)
+    # Reassemble the net total (spendable + liabilities) for the by-currency
+    # breakdown and the legacy total_balance field.
+    total_balance: dict[str, float] = {}
+    for part in (spendable_balance, liabilities_balance):
+        for currency, amount in part.items():
+            total_balance[currency] = total_balance.get(currency, 0.0) + amount
+
+    # Convert each view to primary currency
+    total_balance_primary = await _convert_dict_to_primary(session, total_balance, primary_currency, cutoff)
+    spendable_balance_primary = await _convert_dict_to_primary(session, spendable_balance, primary_currency, cutoff)
+    liabilities_balance_primary = await _convert_dict_to_primary(session, liabilities_balance, primary_currency, cutoff)
 
     # Convert income/expenses to primary currency using amount_primary when available
     # Use real-only totals (without projections) to avoid double-counting;
@@ -400,6 +469,10 @@ async def get_summary(
     return DashboardSummary(
         total_balance=total_balance,
         total_balance_primary=round(total_balance_primary, 2),
+        spendable_balance=spendable_balance,
+        spendable_balance_primary=round(spendable_balance_primary, 2),
+        liabilities_balance=liabilities_balance,
+        liabilities_balance_primary=round(liabilities_balance_primary, 2),
         balance_date=cutoff.isoformat(),
         monthly_income=monthly_income,
         monthly_expenses=abs(monthly_expenses),
@@ -412,6 +485,9 @@ async def get_summary(
         assets_value_primary=round(assets_value_primary, 2),
         primary_currency=primary_currency,
         pending_shares_net=round(pending_shares_net, 2),
+        period_start=month_start.isoformat(),
+        period_end=(month_end - timedelta(days=1)).isoformat(),
+        pay_cycle_start_day=cycle_start_day,
     )
 
 
@@ -492,11 +568,11 @@ async def get_spending_by_category(
     if not month:
         month = date.today().replace(day=1)
 
-    month_start, month_end = _month_range(month)
+    user = await session.get(User, user_id)
+    month_start, month_end = _period_range(month, _cycle_start_day(user))
     filtered = account_ids is not None
     acct_filter = [Transaction.account_id.in_(account_ids)] if filtered else []
 
-    user = await session.get(User, user_id)
     accounting_mode = await get_credit_card_accounting_mode(session)
     primary_currency = user.primary_currency if user else get_settings().default_currency
     report_date = reporting_date_col(accounting_mode)
@@ -737,10 +813,9 @@ async def get_projected_transactions(
     if not month:
         month = date.today().replace(day=1)
 
-    month_start, month_end = _month_range(month)
-
     # Get user's primary currency for live conversion
     user = await session.get(User, user_id)
+    month_start, month_end = _period_range(month, _cycle_start_day(user))
     primary_currency = user.primary_currency if user else get_settings().default_currency
 
     result = await session.execute(
@@ -913,27 +988,58 @@ async def _account_balance_at(
 async def _total_balance_by_currency(
     session: AsyncSession, workspace_id: uuid.UUID, cutoff: date,
     account_ids: Optional[list[uuid.UUID]] = None,
+    spendable_only: bool = False,
 ) -> dict[str, float]:
-    """Get total balance across all open accounts at a date, grouped by currency."""
+    """Get total balance across all open accounts at a date, grouped by currency.
+
+    ``spendable_only`` excludes credit-card accounts, giving a cash (checking/
+    savings) balance rather than net worth."""
     accounts = await _get_open_accounts(session, workspace_id, account_ids)
     totals: dict[str, float] = {}
     for account in accounts:
+        if spendable_only and account.type == "credit_card":
+            continue
         bal = await _account_balance_at(session, account, cutoff)
         totals[account.currency] = totals.get(account.currency, 0) + bal
     return totals
+
+
+async def _balances_split_by_currency(
+    session: AsyncSession, workspace_id: uuid.UUID, cutoff: date,
+    account_ids: Optional[list[uuid.UUID]] = None,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Split balances into (spendable, liabilities) by currency at a date.
+
+    Spendable = every non-credit-card account (checking, cash, savings...).
+    Liabilities = credit cards, whose balance is negative (debt) under the
+    codebase's positive-for-debt convention. Keeping the card debt out of the
+    spendable headline is what stops a funded account from reading negative
+    just because a card carries a running balance."""
+    accounts = await _get_open_accounts(session, workspace_id, account_ids)
+    spendable: dict[str, float] = {}
+    liabilities: dict[str, float] = {}
+    for account in accounts:
+        bal = await _account_balance_at(session, account, cutoff)
+        bucket = liabilities if account.type == "credit_card" else spendable
+        bucket[account.currency] = bucket.get(account.currency, 0) + bal
+    return spendable, liabilities
 
 
 async def _balance_at(
     session: AsyncSession, workspace_id: uuid.UUID, cutoff: date,
     *, primary_currency_hint: Optional[str] = None,
     account_ids: Optional[list[uuid.UUID]] = None,
+    spendable_only: bool = False,
 ) -> float:
     """Get total balance across all open accounts at a specific date, converted to primary currency.
 
     `primary_currency_hint` lets callers avoid an extra User lookup when they
-    already know the workspace's primary currency.
+    already know the workspace's primary currency. `spendable_only` excludes
+    credit-card accounts (cash view instead of net worth).
     """
-    totals = await _total_balance_by_currency(session, workspace_id, cutoff, account_ids)
+    totals = await _total_balance_by_currency(
+        session, workspace_id, cutoff, account_ids, spendable_only=spendable_only
+    )
     if not totals:
         return 0.0
 
@@ -957,6 +1063,7 @@ async def _daily_balance_deltas_by_date(
     *,
     primary_currency_hint: Optional[str] = None,
     account_ids: Optional[list[uuid.UUID]] = None,
+    spendable_only: bool = False,
 ) -> dict[date, float]:
     """Get daily balance deltas for a date range [start, end), keyed by date.
 
@@ -964,6 +1071,9 @@ async def _daily_balance_deltas_by_date(
     foreign txs within an account), grouped by date and account currency,
     then converts each currency to primary. This is consistent with
     ``_balance_at`` and avoids per-transaction FX conversion loops.
+
+    ``spendable_only`` excludes credit-card accounts so the deltas track cash
+    movement (checking/savings) rather than net worth.
     """
     effective = case(
         (Transaction.currency == Account.currency, Transaction.amount),
@@ -992,6 +1102,7 @@ async def _daily_balance_deltas_by_date(
                 Category.is_ignored == False,
             ),
             *( [Transaction.account_id.in_(account_ids)] if account_ids is not None else [] ),
+            *( [Account.type != "credit_card"] if spendable_only else [] ),
         )
         .group_by(Transaction.date, Account.currency)
     )
@@ -1007,27 +1118,6 @@ async def _daily_balance_deltas_by_date(
     return deltas
 
 
-async def _daily_deltas(
-    session: AsyncSession,
-    workspace_id: uuid.UUID,
-    start: date,
-    end: date,
-    *,
-    primary_currency_hint: Optional[str] = None,
-    account_ids: Optional[list[uuid.UUID]] = None,
-) -> dict[int, float]:
-    """Get daily balance deltas for a date range [start, end), keyed by day-of-month."""
-    by_date = await _daily_balance_deltas_by_date(
-        session,
-        workspace_id,
-        start,
-        end,
-        primary_currency_hint=primary_currency_hint,
-        account_ids=account_ids,
-    )
-    return {tx_date.day: amount for tx_date, amount in by_date.items()}
-
-
 async def get_balance_history(
     session: AsyncSession,
     workspace_id: uuid.UUID,
@@ -1038,73 +1128,91 @@ async def get_balance_history(
     if not month:
         month = date.today().replace(day=1)
 
-    month_start, month_end = _month_range(month)
-    prev_month_start = (month_start - timedelta(days=1)).replace(day=1)
-    prev_month_end = month_start
-
-    today = date.today()
-    is_current = month_start.year == today.year and month_start.month == today.month
-    days_in_month = (month_end - month_start).days
-    cutoff_day = today.day if is_current else days_in_month
-
-    prev_days_in_month = (prev_month_end - prev_month_start).days
-
-    # Look up the user's primary currency once so the helpers can avoid
-    # re-querying.
+    # Look up the user once: primary currency + pay-cycle preference.
     user = await session.get(User, user_id)
     primary_currency = user.primary_currency if user else get_settings().default_currency
+    cycle_start_day = _cycle_start_day(user)
 
-    # Starting balances
+    # Period runs payday→payday when a cycle is set, else the calendar month.
+    # The comparison "previous" series is the cycle immediately before. When no
+    # cycle is configured these collapse to the current/previous calendar month
+    # (identical to the old behavior). The series are indexed 1..N by *position*
+    # in the period (not day-of-month) so a period spanning two calendar months
+    # stays contiguous; each point also carries its real ISO date for drilldowns.
+    period_start, period_end = _period_range(month, cycle_start_day)
+    prev_ref_month = (period_start - timedelta(days=1)).replace(day=1)
+    prev_start, prev_end = _period_range(prev_ref_month, cycle_start_day)
+
+    today = date.today()
+    is_current = period_start <= today < period_end
+
+    # The Balance Flow tracks spendable cash (checking/savings), excluding
+    # credit cards — so the line reflects money in the account, not net worth.
+    # A card carrying debt would otherwise drag the whole line underwater even
+    # when the account is funded (see the net-vs-cash confusion this fixes).
+    # Starting balances (end of day before each period)
     current_start = await _balance_at(
-        session, workspace_id, month_start - timedelta(days=1),
+        session, workspace_id, period_start - timedelta(days=1),
         primary_currency_hint=primary_currency, account_ids=account_ids,
+        spendable_only=True,
     )
-    prev_start = await _balance_at(
-        session, workspace_id, prev_month_start - timedelta(days=1),
+    prev_start_bal = await _balance_at(
+        session, workspace_id, prev_start - timedelta(days=1),
         primary_currency_hint=primary_currency, account_ids=account_ids,
-    )
-
-    # Daily deltas from real transactions
-    current_deltas = await _daily_deltas(
-        session, workspace_id, month_start, month_end,
-        primary_currency_hint=primary_currency, account_ids=account_ids,
-    )
-    prev_deltas = await _daily_deltas(
-        session, workspace_id, prev_month_start, prev_month_end,
-        primary_currency_hint=primary_currency, account_ids=account_ids,
+        spendable_only=True,
     )
 
-    # Recurring projections for future days of current month (converted to primary currency)
-    proj_deltas: dict[int, float] = {}
-    if month_end > today:
-        proj_start = max(month_start, today + timedelta(days=1))
+    # Daily deltas from real transactions, keyed by actual date.
+    current_deltas = await _daily_balance_deltas_by_date(
+        session, workspace_id, period_start, period_end,
+        primary_currency_hint=primary_currency, account_ids=account_ids,
+        spendable_only=True,
+    )
+    prev_deltas = await _daily_balance_deltas_by_date(
+        session, workspace_id, prev_start, prev_end,
+        primary_currency_hint=primary_currency, account_ids=account_ids,
+        spendable_only=True,
+    )
+
+    # Recurring projections for future days of the current period.
+    proj_deltas: dict[date, float] = {}
+    if period_end > today:
+        proj_start = max(period_start, today + timedelta(days=1))
         projections = await _get_recurring_projections(
-            session, workspace_id, proj_start, month_end, account_ids
+            session, workspace_id, proj_start, period_end, account_ids
         )
         for proj in projections:
-            day = proj["date"].day
+            d = proj["date"]
             proj_converted, _ = await convert(
                 session, Decimal(str(proj["amount"])), proj["currency"], primary_currency,
             )
             amount = float(proj_converted)
-            signed = amount if proj["type"] == "credit" else -amount
-            proj_deltas[day] = proj_deltas.get(day, 0) + signed
+            proj_deltas[d] = proj_deltas.get(d, 0) + (amount if proj["type"] == "credit" else -amount)
 
-    # Build current month daily balances
+    # Walk the current period day by day; index = position (1-based).
     current_daily = []
     balance = current_start
-    for day in range(1, days_in_month + 1):
-        balance += current_deltas.get(day, 0) + proj_deltas.get(day, 0)
+    idx = 0
+    d = period_start
+    while d < period_end:
+        idx += 1
+        balance += current_deltas.get(d, 0) + proj_deltas.get(d, 0)
+        show = (not is_current) or (d <= today)
         current_daily.append(DailyBalance(
-            day=day,
-            balance=round(balance, 2) if day <= cutoff_day else None,
+            day=idx, date=d.isoformat(),
+            balance=round(balance, 2) if show else None,
         ))
+        d += timedelta(days=1)
 
-    # Build previous month daily balances
+    # Walk the previous period the same way, so the chart overlays by position.
     prev_daily = []
-    balance = prev_start
-    for day in range(1, prev_days_in_month + 1):
-        balance += prev_deltas.get(day, 0)
-        prev_daily.append(DailyBalance(day=day, balance=round(balance, 2)))
+    balance = prev_start_bal
+    idx = 0
+    d = prev_start
+    while d < prev_end:
+        idx += 1
+        balance += prev_deltas.get(d, 0)
+        prev_daily.append(DailyBalance(day=idx, date=d.isoformat(), balance=round(balance, 2)))
+        d += timedelta(days=1)
 
     return BalanceHistory(current=current_daily, previous=prev_daily)

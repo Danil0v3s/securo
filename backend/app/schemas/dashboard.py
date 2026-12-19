@@ -4,8 +4,15 @@ from pydantic import BaseModel
 
 
 class DashboardSummary(BaseModel):
-    total_balance: dict[str, float]  # currency -> amount
+    total_balance: dict[str, float]  # currency -> amount (net: spendable + liabilities)
     total_balance_primary: float = 0.0  # consolidated in primary currency
+    # Spendable cash (non-credit-card accounts + assets), and credit-card
+    # liabilities (negative = owed) — split out so the headline shows money on
+    # hand with card debt on its own line instead of netted into one figure.
+    spendable_balance: dict[str, float] = {}
+    spendable_balance_primary: float = 0.0
+    liabilities_balance: dict[str, float] = {}
+    liabilities_balance_primary: float = 0.0
     balance_date: str  # ISO date string, e.g. "2026-03-02"
     monthly_income: float
     monthly_expenses: float
@@ -23,6 +30,12 @@ class DashboardSummary(BaseModel):
     # waiting to be paid back). Computed from group balance lines so
     # it already accounts for any partial settlements.
     pending_shares_net: float = 0.0
+    # Reporting-period window actually used (ISO dates, inclusive end). Equals
+    # the calendar month unless a pay cycle is configured, in which case it runs
+    # payday→payday. ``pay_cycle_start_day`` is null when unset (calendar month).
+    period_start: Optional[str] = None
+    period_end: Optional[str] = None
+    pay_cycle_start_day: Optional[int] = None
 
 
 class SpendingByCategory(BaseModel):
@@ -41,7 +54,8 @@ class MonthlyTrend(BaseModel):
 
 
 class DailyBalance(BaseModel):
-    day: int
+    day: int  # 1-based position within the period (not day-of-month)
+    date: Optional[str] = None  # ISO date of this point; used for drilldowns
     balance: Optional[float]  # None for future days beyond cutoff
 
 

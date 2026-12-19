@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { getAccountName } from '@/lib/account-utils'
-import { currentMonth, shiftMonth, monthLastDay, monthLabel, monthRange } from '@/lib/month-utils'
+import { currentMonth, shiftMonth, monthLabel, monthRange, periodRange } from '@/lib/month-utils'
 import { useTranslation } from 'react-i18next'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -149,8 +149,15 @@ export default function DashboardPage() {
   const [headerCalOpen, setHeaderCalOpen] = useState(false)
   const [hoveredDay, setHoveredDay] = useState<number | null>(null)
   const dateFnsLocale = resolveDateFnsLocale(i18n.resolvedLanguage ?? i18n.language)
-  const { from: monthStart, to: monthEnd } = monthRange(selectedMonth)
+  // monthStart is the first of the calendar month — the `month` param the
+  // backend expects, then expands into the pay-cycle period server-side.
+  const { from: monthStart } = monthRange(selectedMonth)
   const monthParam = monthStart
+  // Pay-cycle period (payday→payday) when the user has a cycle configured; else
+  // the calendar month. Drives every dashboard card so they stay consistent.
+  const cycleStartDay = user?.preferences?.pay_cycle_start_day ?? null
+  const cycleActive = cycleStartDay != null
+  const { from: periodFrom, to: periodTo } = periodRange(selectedMonth, cycleStartDay)
   const uiLocale = i18n.resolvedLanguage ?? i18n.language
   const monthLabelStr = monthLabel(selectedMonth, uiLocale)
 
@@ -188,10 +195,10 @@ export default function DashboardPage() {
   })
 
   const { data: currentMonthTxs, isLoading: currentTxLoading } = useQuery({
-    queryKey: ['transactions', 'cumulative', selectedMonth, activeAccountIds],
+    queryKey: ['transactions', 'cumulative', periodFrom, periodTo, activeAccountIds],
     queryFn: () => transactions.list({
-      from: monthStart,
-      to: monthEnd,
+      from: periodFrom,
+      to: periodTo,
       limit: 500,
       exclude_transfers: true,
       account_ids: acctIds,
@@ -320,23 +327,25 @@ export default function DashboardPage() {
 
   const cumulativeData = useMemo(() => {
     if (!balanceHistory) return []
-    const daysInMonth = monthLastDay(selectedMonth)
-    const result: { day: number; current: number | null; previous: number }[] = []
+    // Series are indexed 1..N by position in the period (payday→payday or the
+    // calendar month), so walk the current series and align the previous period
+    // by the same index. Each point carries its real date for drilldowns.
+    const result: { day: number; date: string | null; current: number | null; previous: number }[] = []
     let lastPrevBalance = 0
-    for (let day = 1; day <= daysInMonth; day++) {
-      const cur = balanceHistory.current.find(d => d.day === day)
-      const prev = balanceHistory.previous.find(d => d.day === day)
+    for (const cur of balanceHistory.current) {
+      const prev = balanceHistory.previous.find(d => d.day === cur.day)
       if (prev?.balance != null) {
         lastPrevBalance = prev.balance
       }
       result.push({
-        day,
-        current: cur?.balance ?? null,
+        day: cur.day,
+        date: cur.date ?? null,
+        current: cur.balance ?? null,
         previous: prev?.balance ?? lastPrevBalance,
       })
     }
     return result
-  }, [balanceHistory, selectedMonth])
+  }, [balanceHistory])
 
   const lastCurrentPoint = [...cumulativeData].reverse().find(d => d.current !== null)
   const lastDay = lastCurrentPoint?.day ?? 0
@@ -346,17 +355,45 @@ export default function DashboardPage() {
 
   const primaryCurrency = summary?.primary_currency ?? userCurrency
   const totalBalance = summary?.total_balance_primary ?? Object.values(summary?.total_balance ?? {}).reduce((a, b) => a + Number(b), 0)
+  // Headline = spendable cash (checking/cash/assets). Credit-card debt is shown
+  // as its own liability line rather than netted into the headline, so a funded
+  // account never reads negative just because a card carries a balance.
+  const spendableBalance = summary?.spendable_balance_primary ?? totalBalance
+  const liabilitiesBalance = summary?.liabilities_balance_primary ?? 0 // negative = owed
+  const hasLiabilities = Math.abs(liabilitiesBalance) >= 0.01
+
+  // Revolving-card plan: for cards with a payment_percent set, the near-term
+  // cash impact is percent × owed (not the full balance). Sum across cards.
+  const cardPaymentPlan = useMemo(() => {
+    const cards = (accountsList ?? []).filter(
+      (a) => a.type === 'credit_card' && a.payment_percent != null,
+    )
+    if (cards.length === 0) return null
+    let payment = 0
+    for (const c of cards) {
+      const owed = Math.abs(Number(c.balance_primary ?? c.current_balance))
+      payment += owed * (Number(c.payment_percent) / 100)
+    }
+    const percentLabel = cards.length === 1 ? `${cards[0].payment_percent}%` : null
+    return { payment, percentLabel }
+  }, [accountsList])
 
 
   // Savings rate & projection
   const income = Number(summary?.monthly_income_primary ?? summary?.monthly_income ?? 0)
   const expenses = Number(summary?.monthly_expenses_primary ?? summary?.monthly_expenses ?? 0)
   const savingsRate = income > 0 ? ((income - expenses) / income) * 100 : 0
-  const isCurrentMonth = selectedMonth === currentMonth()
-  const daysElapsed = isCurrentMonth ? new Date().getDate() : monthLastDay(selectedMonth)
-  const daysInMonth = monthLastDay(selectedMonth)
-  const projectedSpend = expenses > 0 && isCurrentMonth && daysElapsed > 0
-    ? (expenses / daysElapsed) * daysInMonth
+  // Spend projection scales to the *period* (payday→payday or calendar month).
+  const periodStartDate = new Date(periodFrom + 'T00:00:00')
+  const periodEndDate = new Date(periodTo + 'T00:00:00')
+  const todayMidnight = new Date(); todayMidnight.setHours(0, 0, 0, 0)
+  const periodLength = Math.round((periodEndDate.getTime() - periodStartDate.getTime()) / 86400000) + 1
+  const isCurrentPeriod = todayMidnight >= periodStartDate && todayMidnight <= periodEndDate
+  const daysElapsed = isCurrentPeriod
+    ? Math.round((todayMidnight.getTime() - periodStartDate.getTime()) / 86400000) + 1
+    : periodLength
+  const projectedSpend = expenses > 0 && isCurrentPeriod && daysElapsed > 0
+    ? (expenses / daysElapsed) * periodLength
     : null
 
   // Uncategorized data
@@ -596,9 +633,37 @@ export default function DashboardPage() {
                   <Skeleton className="h-7 w-24" />
                 ) : (
                   <div>
-                    <p className={`text-lg font-bold tabular-nums ${totalBalance < 0 ? 'text-rose-500' : 'text-foreground'}`}>
-                      {mask(formatCurrency(totalBalance, primaryCurrency, locale))}
+                    <p className={`text-lg font-bold tabular-nums ${spendableBalance < 0 ? 'text-rose-500' : 'text-foreground'}`}>
+                      {mask(formatCurrency(spendableBalance, primaryCurrency, locale))}
                     </p>
+                    {/* Credit-card owed — shown separately, not netted into the
+                        headline above. Value is negative (debt); display the
+                        magnitude with a "owed" framing. */}
+                    {hasLiabilities && (
+                      <p className="text-[10px] tabular-nums mt-0.5 text-muted-foreground">
+                        {t('dashboard.creditCardOwed', 'Credit card')}:{' '}
+                        <span className="text-rose-500">
+                          −{mask(formatCurrency(Math.abs(liabilitiesBalance), primaryCurrency, locale))}
+                        </span>
+                      </p>
+                    )}
+                    {/* Revolving payment plan: what you'll actually pay this
+                        cycle (percent × owed), the resulting cash, and what
+                        keeps revolving. */}
+                    {hasLiabilities && cardPaymentPlan && (
+                      <p className="text-[10px] tabular-nums mt-0.5 text-muted-foreground">
+                        {t('dashboard.cardPaymentLabel', 'Paying')}
+                        {cardPaymentPlan.percentLabel ? ` ${cardPaymentPlan.percentLabel}` : ''}
+                        {' ≈ '}
+                        {mask(formatCurrency(cardPaymentPlan.payment, primaryCurrency, locale))}
+                        {' · '}
+                        {t('dashboard.cardCashAfter', 'cash after')}{' '}
+                        {mask(formatCurrency(spendableBalance - cardPaymentPlan.payment, primaryCurrency, locale))}
+                        {' · '}
+                        {t('dashboard.cardOwedAfter', 'owed after')}{' '}
+                        {mask(formatCurrency(Math.max(0, Math.abs(liabilitiesBalance) - cardPaymentPlan.payment), primaryCurrency, locale))}
+                      </p>
+                    )}
                     {/* Per-currency breakdown when multiple currencies */}
                     {summary?.total_balance && Object.keys(summary.total_balance).length > 1 && (
                       <div className="flex flex-wrap items-baseline gap-x-1.5 mt-0.5">
@@ -641,8 +706,8 @@ export default function DashboardPage() {
                 onClick={() => setDrillDown({
                   title: t('dashboard.drillDownIncome', { month: monthLabelStr }),
                   type: 'credit',
-                  from: monthStart,
-                  to: monthEnd,
+                  from: periodFrom,
+                  to: periodTo,
                 })}
               >
                 <p className="text-xs font-medium text-muted-foreground mb-0.5">{t('dashboard.monthlyIncome')}</p>
@@ -661,8 +726,8 @@ export default function DashboardPage() {
                 onClick={() => setDrillDown({
                   title: t('dashboard.drillDownExpenses', { month: monthLabelStr }),
                   type: 'debit',
-                  from: monthStart,
-                  to: monthEnd,
+                  from: periodFrom,
+                  to: periodTo,
                 })}
               >
                 <p className="text-xs font-medium text-muted-foreground mb-0.5">{t('dashboard.monthlyExpenses')}</p>
@@ -685,6 +750,14 @@ export default function DashboardPage() {
                 </div>
               )}
             </div>
+
+            {/* Pay-cycle window caption — clarifies that income/expenses above
+                cover payday→payday, not the calendar month. */}
+            {cycleActive && !summaryLoading && summary?.period_start && summary?.period_end && (
+              <p className="text-xs text-muted-foreground mt-2">
+                {t('dashboard.payCyclePeriod', 'Pay cycle')}: {formatDate(summary.period_start, dateLocale)} – {formatDate(summary.period_end, dateLocale)}
+              </p>
+            )}
 
             {/* Spending projection */}
             {projectedSpend !== null && !summaryLoading && (
@@ -772,8 +845,8 @@ export default function DashboardPage() {
                         title: t('dashboard.drillDownCategory', { category: item.category_name, month: monthLabelStr }),
                         category_id: item.category_id,
                         type: 'debit',
-                        from: monthStart,
-                        to: monthEnd,
+                        from: periodFrom,
+                        to: periodTo,
                       })}
                     >
                       <div className="flex items-center gap-3">
@@ -826,7 +899,7 @@ export default function DashboardPage() {
               <div>
                 <p className="text-base font-bold text-foreground">{t('dashboard.balanceFlow')}</p>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  {new Date(`${selectedMonth}-01T00:00:00`).toLocaleDateString(dateLocale)} → {new Date(`${selectedMonth}-${String(lastCurrentPoint?.day ?? monthLastDay(selectedMonth)).padStart(2, '0')}T00:00:00`).toLocaleDateString(dateLocale)}
+                  {new Date(periodFrom + 'T00:00:00').toLocaleDateString(dateLocale)} → {new Date((lastCurrentPoint?.date ?? periodTo) + 'T00:00:00').toLocaleDateString(dateLocale)}
                 </p>
               </div>
               {!balanceHistoryLoading && lastCurrentPoint && (
@@ -855,11 +928,10 @@ export default function DashboardPage() {
                   onMouseLeave={() => setHoveredDay(null)}
                   onClick={(_state) => {
                     // Access activePayload from the underlying native event target chart state
-                    const chartState = _state as unknown as { activePayload?: Array<{ payload: { day: number } }> }
+                    const chartState = _state as unknown as { activePayload?: Array<{ payload: { date: string | null } }> }
                     const payload = chartState?.activePayload ?? []
-                    if (payload[0]) {
-                      const day = String(payload[0].payload.day).padStart(2, '0')
-                      const dateStr = `${selectedMonth}-${day}`
+                    const dateStr = payload[0]?.payload.date
+                    if (dateStr) {
                       setDrillDown({
                         title: t('dashboard.drillDownDay', { date: new Date(dateStr + 'T00:00:00').toLocaleDateString(dateLocale) }),
                         from: dateStr,
@@ -902,7 +974,12 @@ export default function DashboardPage() {
                       value !== null ? (privacyMode ? MASK : formatCurrency(Number(value), userCurrency, locale)) : '\u2014',
                       name === 'current' ? monthLabel(selectedMonth, uiLocale).split(' ')[0] : monthLabel(prevMonth, uiLocale).split(' ')[0],
                     ]}
-                    labelFormatter={(day) => t('dashboard.day', { day })}
+                    labelFormatter={(day) => {
+                      const pt = cumulativeData.find(d => d.day === day)
+                      return pt?.date
+                        ? new Date(pt.date + 'T00:00:00').toLocaleDateString(dateLocale)
+                        : t('dashboard.day', { day })
+                    }}
                     contentStyle={{
                       background: 'var(--card)',
                       color: 'var(--foreground)',

@@ -76,6 +76,10 @@ export interface UserPreferences {
   currency_display?: string
   display_name?: string
   onboarding_completed?: boolean
+  // Day of month (1–28) the pay cycle starts. When set, the dashboard's
+  // period runs payday→payday instead of 1st→last, so an end-of-month
+  // paycheck falls in the month it funds. null/absent = calendar month.
+  pay_cycle_start_day?: number | null
 }
 
 export interface Category {
@@ -148,6 +152,9 @@ export interface Account {
   next_close_date: string | null
   next_due_date: string | null
   minimum_payment: number | null
+  // Percent (0–100) of the card balance the user plans to pay each cycle.
+  // null = pay in full. Drives the revolving-payment cash figure.
+  payment_percent: number | null
   card_brand: string | null
   card_level: string | null
   is_closed: boolean
@@ -511,6 +518,13 @@ export interface TransactionCalendarResponse {
 export interface DashboardSummary {
   total_balance: Record<string, number>
   total_balance_primary: number
+  // Spendable cash (non-credit-card accounts + assets) and credit-card
+  // liabilities (negative = owed), split out so the headline shows money on
+  // hand with card debt on its own line.
+  spendable_balance: Record<string, number>
+  spendable_balance_primary: number
+  liabilities_balance: Record<string, number>
+  liabilities_balance_primary: number
   balance_date: string
   monthly_income: number
   monthly_expenses: number
@@ -526,6 +540,11 @@ export interface DashboardSummary {
   // Negative = net liability, positive = net receivable. Already
   // accounts for partial settlements.
   pending_shares_net: number
+  // Reporting-period window actually used (ISO dates, inclusive end).
+  // Equals the calendar month unless a pay cycle is configured.
+  period_start?: string | null
+  period_end?: string | null
+  pay_cycle_start_day?: number | null
 }
 
 export interface SpendingByCategory {
@@ -544,7 +563,8 @@ export interface MonthlyTrend {
 }
 
 export interface DailyBalance {
-  day: number
+  day: number // 1-based position within the period (not day-of-month)
+  date?: string | null // ISO date of this point; used for drilldowns
   balance: number | null
 }
 
