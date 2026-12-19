@@ -52,3 +52,25 @@ class TestDescriptionSimilarity:
         # Only 1 out of 3 tokens match → 0.33
         score = token_overlap("PAGAMENTO PIX", "UBER TRIP PIX")
         assert score < 0.6
+
+
+class TestDescriptionFolding:
+    """Case, accents and edge punctuation are spelling, not different words."""
+
+    def test_accents_and_brackets_fold(self):
+        # A hand-typed recurring salary against the bank's line for it:
+        # {salary, transferencia, -, vencimento} vs {transferencia, -, vencimento}.
+        score = token_overlap(
+            "Salary (Transferência - Vencimento)", "TRANSFERENCIA - VENCIMENTO"
+        )
+        assert score == pytest.approx(3 / 4)
+        assert score >= 0.6
+
+    def test_lone_punctuation_still_counts_as_before(self):
+        # Kept so scores the sync dedupe is tuned on do not move.
+        assert token_overlap("NETFLIX - SUB", "SPOTIFY - PLAN") == pytest.approx(1 / 3)
+
+    def test_inner_punctuation_keeps_one_token(self):
+        # A reference keeps its hyphen, so it stays one word on each side.
+        assert token_overlap("D01-1234567 AMZN", "D01-1234567 AMZN") == 1.0
+        assert token_overlap("D01-1234567", "D01 1234567") == 0.0

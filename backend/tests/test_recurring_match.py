@@ -1015,3 +1015,27 @@ def test_date_reach_reads_only_the_enabled_rules_windows():
 
     assert rms._date_reach(policy) == (3, 5)
     assert rms._date_reach({"strategies": []}) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_find_placeholder_matches_bank_spelling_of_a_typed_salary(
+    session, test_user, test_workspace, account
+):
+    """A recurring salary typed with accents and brackets still pairs with the
+    bank's capitalised, unaccented line for the same deposit."""
+    bill = await _make_bill(
+        session, test_workspace, test_user, account,
+        description="Salary (Transferência - Vencimento)",
+        amount=Decimal("3708.57"), type="credit", start_date=date(2025, 1, 27),
+    )
+    placeholder = await _add_tx(
+        session, test_user, test_workspace, account,
+        date=date(2025, 1, 27), source="recurring", external_id=None,
+        recurring_transaction_id=bill.id, type="credit",
+        amount=Decimal("3708.57"), description="Salary (Transferência - Vencimento)",
+    )
+    found = await rms.find_placeholder_for_incoming(
+        session, account.id, Decimal("3708.57"), "BRL", "credit",
+        date(2025, 1, 25), "TRANSFERENCIA - VENCIMENTO",
+    )
+    assert found is not None and found.id == placeholder.id

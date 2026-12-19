@@ -12,7 +12,10 @@ the pure engine may import without giving up what makes it pure.
 
 It is deliberately unforgiving. A bank string and a hand-typed one rarely
 share tokens exactly, which is why the exact-amount signal carries the
-weight and this only guards against two promises of the same value.
+weight and this only guards against two promises of the same value. It
+does fold case, accents and the punctuation around a word, because those
+are how one bank and one person spell the same word differently, not a
+different word.
 """
 from __future__ import annotations
 
@@ -21,12 +24,35 @@ import unicodedata
 from typing import Optional
 
 
+#: Punctuation hugging a word, such as the bracket of "(Transferência". Only
+#: the edges come off, so a reference such as "D01-1234567" stays one token.
+#: A token that is nothing but punctuation (the dash in "A - B") is kept as
+#: it is: dropping it would change the count of words, the denominator, and
+#: move scores that sync deduplication is tuned against.
+_EDGE_PUNCTUATION = re.compile(r"^[\W_]+|[\W_]+$")
+
+
+def _tokens(value: str) -> set[str]:
+    """Whitespace words, case and accents folded, edge punctuation off.
+
+    A recurring entry someone typed reads "Salary (Transferência -
+    Vencimento)" while the bank prints "TRANSFERENCIA - VENCIMENTO". Compared
+    raw, the two share only the lone dash; folded, they share both words too.
+    """
+    folded = unicodedata.normalize("NFKD", value.casefold())
+    stripped = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    return {_EDGE_PUNCTUATION.sub("", word) or word for word in stripped.split()}
+
+
 def token_overlap(a: Optional[str], b: Optional[str]) -> float:
-    """0 when nothing is shared, 1 when the words are the same set."""
+    """0 when nothing is shared, 1 when the words are the same set.
+
+    Case, accents and punctuation at a word's edges do not count.
+    """
     if not a or not b:
         return 0.0
-    tokens_a = {token for token in a.lower().split() if token}
-    tokens_b = {token for token in b.lower().split() if token}
+    tokens_a = _tokens(a)
+    tokens_b = _tokens(b)
     if not tokens_a or not tokens_b:
         return 0.0
     return len(tokens_a & tokens_b) / max(len(tokens_a), len(tokens_b))
