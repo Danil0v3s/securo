@@ -12,6 +12,11 @@ from app.models.recurring_transaction import RecurringTransaction
 from app.models.transaction import Transaction
 from app.services.transaction_calendar_service import get_transaction_calendar
 
+# Most fixtures project recurring occurrences onto fixed 2026 (and older)
+# dates. The calendar never projects onto a day already gone, so pin its
+# "today" before every fixture to keep them all in the future.
+_BEFORE_FIXTURES = date(2000, 1, 1)
+
 
 @pytest.mark.asyncio
 async def test_transaction_calendar_combines_actual_projected_and_balances(
@@ -81,7 +86,8 @@ async def test_transaction_calendar_combines_actual_projected_and_balances(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
 
     assert calendar.month == "2026-07"
@@ -147,6 +153,7 @@ async def test_transaction_calendar_respects_account_filter(
         test_user.id,
         month=date(2026, 7, 1),
         account_ids=[kept.id],
+        today=_BEFORE_FIXTURES,
     )
 
     july_3 = next(day for day in calendar.days if day.date == date(2026, 7, 3))
@@ -176,7 +183,8 @@ async def test_transaction_calendar_keeps_pending_in_projected_activity(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
     july_8 = next(day for day in calendar.days if day.date == date(2026, 7, 8))
     assert july_8.actual_count == 0
@@ -231,6 +239,7 @@ async def test_transaction_calendar_single_foreign_account_uses_primary_currency
         test_user.id,
         month=date(2026, 7, 1),
         account_ids=[account.id],
+        today=_BEFORE_FIXTURES,
     )
 
     assert calendar.currency == "BRL"
@@ -277,7 +286,8 @@ async def test_transaction_calendar_skips_closed_account_recurring_projections(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
 
     july_10 = next(day for day in calendar.days if day.date == date(2026, 7, 10))
@@ -323,7 +333,8 @@ async def test_transaction_calendar_splits_mixed_day_and_keeps_combined_totals(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
 
     july_15 = next(day for day in calendar.days if day.date == date(2026, 7, 15))
@@ -381,7 +392,8 @@ async def test_transaction_calendar_transfer_buckets_stay_out_of_activity(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
 
     july_8 = next(day for day in calendar.days if day.date == date(2026, 7, 8))
@@ -440,7 +452,8 @@ async def test_transaction_calendar_opening_balance_and_ignored_category(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
 
     july_1 = next(day for day in calendar.days if day.date == date(2026, 7, 1))
@@ -507,7 +520,8 @@ async def test_transaction_calendar_ignored_projection_matches_posted_balance(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
     by_date = {day.date: day for day in calendar.days}
 
@@ -559,7 +573,8 @@ async def test_transaction_calendar_uses_effective_weekend_date_and_balance(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
     july_31 = next(day for day in calendar.days if day.date == date(2026, 7, 31))
     august_1 = next(day for day in calendar.days if day.date == date(2026, 8, 1))
@@ -640,10 +655,12 @@ async def test_transaction_calendar_weekend_balance_matches_overlapping_views(
     await session.commit()
 
     august = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 8, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 8, 1),
+        today=_BEFORE_FIXTURES,
     )
     september = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 9, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 9, 1),
+        today=_BEFORE_FIXTURES,
     )
     august_by_date = {day.date: day for day in august.days}
     september_by_date = {day.date: day for day in september.days}
@@ -702,10 +719,12 @@ async def test_transaction_calendar_overlap_carries_virtual_occurrences(
     await session.commit()
 
     august = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 8, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 8, 1),
+        today=_BEFORE_FIXTURES,
     )
     september = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 9, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 9, 1),
+        today=_BEFORE_FIXTURES,
     )
     august_by_date = {day.date: day for day in august.days}
     september_by_date = {day.date: day for day in september.days}
@@ -782,7 +801,8 @@ async def test_transaction_calendar_does_not_carry_ignored_virtual_occurrences(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 9, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 9, 1),
+        today=_BEFORE_FIXTURES,
     )
     by_date = {day.date: day for day in calendar.days}
 
@@ -845,7 +865,8 @@ async def test_transaction_calendar_carries_more_than_occurrence_safety_limit(
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 9, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 9, 1),
+        today=_BEFORE_FIXTURES,
     )
     grid_start = next(day for day in calendar.days if day.date == date(2026, 8, 30))
 
@@ -911,10 +932,12 @@ async def test_transaction_calendar_ignored_actual_is_consistent_across_months(
     await session.commit()
 
     august = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 8, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 8, 1),
+        today=_BEFORE_FIXTURES,
     )
     september = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 9, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 9, 1),
+        today=_BEFORE_FIXTURES,
     )
     august_by_date = {day.date: day for day in august.days}
     september_by_date = {day.date: day for day in september.days}
@@ -958,7 +981,8 @@ async def test_transaction_calendar_shows_closed_account_history_but_not_its_bal
     await session.commit()
 
     calendar = await get_transaction_calendar(
-        session, test_workspace.id, test_user.id, month=date(2026, 7, 1)
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=_BEFORE_FIXTURES,
     )
 
     july_3 = next(day for day in calendar.days if day.date == date(2026, 7, 3))
@@ -967,3 +991,116 @@ async def test_transaction_calendar_shows_closed_account_history_but_not_its_bal
     assert july_3.items[0].description == "Old fee"
     # The balance is what the open accounts hold; the closed account is not part of it.
     assert july_3.ending_balance == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_transaction_calendar_balance_leaves_out_credit_card_debt(
+    session: AsyncSession, test_user, test_workspace
+):
+    """A funded checking account must not read negative because a card carries
+    debt. The card's purchases are still listed as expenses, and a card payment
+    moves cash on the day checking pays it."""
+    checking = Account(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+        name="Checking", type="checking", balance=Decimal("0"), currency="BRL",
+    )
+    card = Account(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+        name="Card", type="credit_card", balance=Decimal("0"), currency="BRL",
+    )
+    session.add_all([checking, card])
+    await session.flush()
+    session.add_all([
+        Transaction(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            account_id=checking.id, description="Seed", amount=Decimal("1000"),
+            currency="BRL", date=date(2026, 6, 20), type="credit", source="manual",
+        ),
+        Transaction(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            account_id=card.id, description="Old card debt", amount=Decimal("5000"),
+            currency="BRL", date=date(2026, 6, 20), type="debit", source="manual",
+        ),
+        Transaction(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            account_id=card.id, description="Card groceries", amount=Decimal("80"),
+            currency="BRL", date=date(2026, 7, 3), type="debit", source="manual",
+        ),
+        Transaction(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            account_id=checking.id, description="Card payment", amount=Decimal("200"),
+            currency="BRL", date=date(2026, 7, 8), type="debit", source="manual",
+        ),
+        RecurringTransaction(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            account_id=card.id, description="Streaming", amount=Decimal("15"),
+            currency="BRL", type="debit", frequency="monthly",
+            start_date=date(2026, 7, 12), next_occurrence=date(2026, 7, 12),
+        ),
+    ])
+    await session.commit()
+
+    calendar = await get_transaction_calendar(
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1), today=_BEFORE_FIXTURES
+    )
+    by_date = {day.date: day for day in calendar.days}
+
+    assert by_date[date(2026, 7, 1)].ending_balance == 1000.0
+    # Card purchase: listed as an expense, cash untouched.
+    assert by_date[date(2026, 7, 3)].expense == 80.0
+    assert by_date[date(2026, 7, 3)].ending_balance == 1000.0
+    # Paying the card is what moves cash.
+    assert by_date[date(2026, 7, 8)].ending_balance == 800.0
+    # A recurring on the card is projected, but does not move cash either.
+    assert by_date[date(2026, 7, 12)].projected_expense == 15.0
+    assert by_date[date(2026, 7, 12)].ending_balance == 800.0
+
+    # Viewing the card alone still shows the card's own balance.
+    card_only = await get_transaction_calendar(
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        account_ids=[card.id], today=_BEFORE_FIXTURES,
+    )
+    card_days = {day.date: day for day in card_only.days}
+    assert card_days[date(2026, 7, 1)].ending_balance == -5000.0
+    assert card_days[date(2026, 7, 3)].ending_balance == -5080.0
+    assert card_days[date(2026, 7, 12)].ending_balance == -5095.0
+
+
+@pytest.mark.asyncio
+async def test_transaction_calendar_does_not_project_onto_past_days(
+    session: AsyncSession, test_user, test_workspace
+):
+    """A recurring whose next_occurrence went stale (auto-generate off, or a
+    charge never linked) must not be projected onto days already gone: it
+    deducts money the balance either already reflects or never lost."""
+    account = Account(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+        name="Checking", type="checking", balance=Decimal("0"), currency="BRL",
+    )
+    session.add(account)
+    await session.flush()
+    session.add_all([
+        Transaction(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            account_id=account.id, description="Seed", amount=Decimal("1000"),
+            currency="BRL", date=date(2026, 6, 20), type="credit", source="manual",
+        ),
+        RecurringTransaction(
+            id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id,
+            account_id=account.id, description="Insurance", amount=Decimal("30"),
+            currency="BRL", type="debit", frequency="weekly", auto_generate=False,
+            start_date=date(2026, 5, 1), next_occurrence=date(2026, 5, 1),
+        ),
+    ])
+    await session.commit()
+
+    calendar = await get_transaction_calendar(
+        session, test_workspace.id, test_user.id, month=date(2026, 7, 1),
+        today=date(2026, 7, 15),
+    )
+    by_date = {day.date: day for day in calendar.days}
+
+    projected_days = sorted(d for d, day in by_date.items() if day.projected_count)
+    assert projected_days == [date(2026, 7, 17), date(2026, 7, 24), date(2026, 7, 31)]
+    assert by_date[date(2026, 7, 15)].ending_balance == 1000.0
+    assert by_date[date(2026, 7, 31)].ending_balance == 910.0

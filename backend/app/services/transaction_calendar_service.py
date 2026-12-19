@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Literal, Optional, cast
+from typing import Callable, Literal, Optional, cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,9 +20,11 @@ from app.schemas.transaction_calendar import (
     TransactionCalendarResponse,
 )
 from app.services.dashboard_service import (
+    _NON_CASH_ACCOUNT_TYPES,
     _balance_at,
     _daily_balance_deltas_by_date,
     _get_forecast_transactions,
+    _get_open_accounts,
 )
 from app.services.fx_rate_service import convert as fx_convert
 from app.services.recurring_transaction_service import (
@@ -37,13 +39,30 @@ async def get_transaction_calendar(
     user_id: uuid.UUID,
     month: Optional[date] = None,
     account_ids: Optional[list[uuid.UUID]] = None,
+    today: Optional[date] = None,
 ) -> TransactionCalendarResponse:
     """Build a read-only month-grid transaction calendar.
 
     The calendar shows posted/manual transactions plus virtual recurring
     occurrences. Virtual rows are never persisted; they only affect the daily
     projected ending balance returned by this read endpoint.
+
+    The running balance is cash. Credit cards and loans are left out of it
+    whenever a cash account is in scope, the same split the Balance Flow uses:
+    card debt is not money the user is short of today, and summing it in made
+    a funded checking account read negative every day. Card activity is still
+    listed and still counts as income/expense; paying the card lowers the
+    balance on the day the cash account pays it. A view with only debt
+    accounts keeps their own balance, since there is no cash to show.
+
+    ``today`` is where virtual recurring projections start (defaults to
+    ``app_today()``). Nothing is projected onto a day already gone: a past
+    occurrence is either posted already or belongs to a bill whose
+    next_occurrence went stale (auto-generate off, or a charge that never got
+    linked), and deducting it would promise a balance that never happens.
     """
+    if today is None:
+        today = app_today()
     if month is None:
         month = app_today().replace(day=1)
     month_start = month.replace(day=1)
@@ -77,12 +96,20 @@ async def get_transaction_calendar(
         for d in _date_range(grid_start, grid_end)
     }
 
+    in_scope = await _get_open_accounts(session, workspace_id, requested_account_ids)
+    cash_ids = [a.id for a in in_scope if a.type not in _NON_CASH_ACCOUNT_TYPES]
+    balance_account_ids = cash_ids if cash_ids else requested_account_ids
+    balance_scope = set(cash_ids) if cash_ids else None
+
+    def moves_balance(account_id: Optional[uuid.UUID]) -> bool:
+        return balance_scope is None or account_id in balance_scope
+
     start_balance = await _balance_at(
         session,
         workspace_id,
         grid_start - timedelta(days=1),
         primary_currency_hint=primary_currency,
-        account_ids=requested_account_ids,
+        account_ids=balance_account_ids,
         include_pending=True,
     )
 
@@ -92,7 +119,7 @@ async def get_transaction_calendar(
     if grid_start > app_today():
         before_grid_rows = await _get_forecast_transactions(
             session, workspace_id, app_today() + timedelta(days=1), grid_start,
-            requested_account_ids,
+            balance_account_ids,
         )
         for tx in before_grid_rows:
             if tx.is_ignored or (tx.category and tx.category.is_ignored):
@@ -110,7 +137,7 @@ async def get_transaction_calendar(
         grid_start,
         grid_end,
         primary_currency_hint=primary_currency,
-        account_ids=requested_account_ids,
+        account_ids=balance_account_ids,
     )
     for tx in actual_rows:
         if tx.date not in days:
@@ -178,7 +205,7 @@ async def get_transaction_calendar(
         # Forecast rows are excluded from actual deltas but included in the
         # projected walk. The seed already contains forecast rows before the
         # grid; rows inside the grid are applied here.
-        if not ignored:
+        if not ignored and moves_balance(tx.account_id):
             forecast_deltas[tx.date] = forecast_deltas.get(tx.date, 0.0) + await _signed_balance_delta_primary(
                 session, tx, primary_currency
             )
@@ -190,6 +217,8 @@ async def get_transaction_calendar(
         grid_start,
         grid_end,
         requested_account_ids,
+        today=today,
+        moves_balance=moves_balance,
     )
     start_balance += carried_projected_delta
     for item, signed_delta in projected_items:
@@ -402,13 +431,15 @@ def _forecast_item(
     )
 
 
-def _count_occurrences_before(recurring: RecurringTransaction, end: date) -> int:
-    """Count still-virtual effective occurrences before ``end`` without truncating."""
+def _count_occurrences_before(
+    recurring: RecurringTransaction, end: date, since: date
+) -> int:
+    """Count still-virtual effective occurrences in ``[since, end)`` without truncating."""
     nominal_start = recurring.next_occurrence
     first_effective = adjust_weekend_date(
         nominal_start, recurring.weekend_adjustment
     )
-    range_start = min(nominal_start, first_effective)
+    range_start = max(min(nominal_start, first_effective), since)
     range_end = end
     if recurring.end_date is not None:
         final_effective = adjust_weekend_date(
@@ -443,6 +474,9 @@ async def _project_recurring_items(
     start: date,
     end: date,
     account_ids: Optional[list[uuid.UUID]],
+    *,
+    today: date,
+    moves_balance: Callable[[Optional[uuid.UUID]], bool],
 ) -> tuple[list[tuple[TransactionCalendarItem, float]], dict[date, float], float]:
     stmt = (
         select(RecurringTransaction)
@@ -474,7 +508,7 @@ async def _project_recurring_items(
             start=rec.next_occurrence,
             frequency=rec.frequency,
             end_date=rec.end_date,
-            range_start=start,
+            range_start=max(start, today),
             range_end=end,
             intended_day=rec.day_of_month or rec.start_date.day,
             weekend_adjustment=rec.weekend_adjustment,
@@ -487,8 +521,10 @@ async def _project_recurring_items(
         signed_delta = amount_primary if rec.type == "credit" else -amount_primary
         is_transfer = bool(category and category.treat_as_transfer)
         is_ignored = bool(category and category.is_ignored)
-        if not is_ignored:
-            carried_delta += _count_occurrences_before(rec, start) * signed_delta
+        # A recurring charged to a card or loan moves debt, not cash.
+        counts_in_balance = not is_ignored and moves_balance(rec.account_id)
+        if counts_in_balance:
+            carried_delta += _count_occurrences_before(rec, start, today) * signed_delta
         for occ_date in occurrences:
             item = TransactionCalendarItem(
                 kind="projected",
@@ -514,6 +550,6 @@ async def _project_recurring_items(
             # projected balance: _daily_balance_deltas_by_date already leaves the
             # posted version out, so counting the projection here would promise a
             # balance that reverts the day the recurring actually posts.
-            if not is_ignored:
+            if counts_in_balance:
                 deltas[occ_date] = deltas.get(occ_date, 0.0) + signed_delta
     return items, deltas, carried_delta
